@@ -1,0 +1,229 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <DHT.h>
+#include <ArduinoJson.h>
+
+// ===== WiFi Config =====
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// ===== Sensor Config =====
+#define ONE_WIRE_BUS 4     // DS18B20 pin
+#define DHTPIN 5           // DHT sensor pin
+#define DHTTYPE DHT22      // or DHT11
+
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature ds18b20(&oneWire);
+DHT dht(DHTPIN, DHTTYPE);
+
+// ===== Relay Config =====
+#define RELAY_PIN 2
+bool relayState = false;
+
+// ===== Web Server =====
+WebServer server(80);
+
+// ===== Control Settings =====
+float tempThreshold = 30.0;
+float humThreshold = 70.0;
+bool autoControl = false;
+
+// ===== Data Storage =====
+struct SensorReading {
+  unsigned long timestamp;
+  float ds18b20_temp;
+  float dht_temp;
+  float dht_hum;
+  bool relay;
+};
+
+const int MAX_READINGS = 100;
+SensorReading readings[MAX_READINGS];
+int readingIndex = 0;
+int totalReadings = 0;
+
+// ===== CORS Headers =====
+void setCORSHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+// ===== API: /api/data =====
+void handleData() {
+  setCORSHeaders();
+  
+  ds18b20.requestTemperatures();
+  float ds18b20Temp = ds18b20.getTempCByIndex(0);
+  float dhtTemp = dht.readTemperature();
+  float dhtHum = dht.readHumidity();
+  
+  // Handle sensor errors
+  if (ds18b20Temp == DEVICE_DISCONNECTED_C) ds18b20Temp = -999;
+  if (isnan(dhtTemp)) dhtTemp = -999;
+  if (isnan(dhtHum)) dhtHum = -999;
+  
+  // Store reading in history
+  readings[readingIndex] = {millis(), ds18b20Temp, dhtTemp, dhtHum, relayState};
+  readingIndex = (readingIndex + 1) % MAX_READINGS;
+  if (totalReadings < MAX_READINGS) totalReadings++;
+  
+  // Auto control logic
+  if (autoControl && ds18b20Temp != -999 && dhtHum != -999) {
+    if ((ds18b20Temp >= tempThreshold || dhtHum >= humThreshold) && !relayState) {
+      digitalWrite(RELAY_PIN, HIGH);
+      relayState = true;
+      Serial.println("Auto: Relay ON");
+    } else if (ds18b20Temp < tempThreshold && dhtHum < humThreshold && relayState) {
+      digitalWrite(RELAY_PIN, LOW);
+      relayState = false;
+      Serial.println("Auto: Relay OFF");
+    }
+  }
+  
+  StaticJsonDocument<300> doc;
+  doc["timestamp"] = millis();
+  doc["ds18b20_temp"] = ds18b20Temp;
+  doc["dht_temp"] = dhtTemp;
+  doc["dht_hum"] = dhtHum;
+  doc["relay"] = relayState ? "ON" : "OFF";
+  
+  String response;
+  serializeJson(doc, response);
+  server.send(200, "application/json", response);
+}
+
+// ===== API: /api/relay/on =====
+void handleRelayOn() {
+  setCORSHeaders();
+  digitalWrite(RELAY_PIN, HIGH);
+  relayState = true;
+  server.send(200, "application/json", "{\"relay\":\"ON\"}");
+}
+
+// ===== API: /api/relay/off =====
+void handleRelayOff() {
+  setCORSHeaders();
+  digitalWrite(RELAY_PIN, LOW);
+  relayState = false;
+  server.send(200, "application/json", "{\"relay\":\"OFF\"}");
+}
+
+// ===== API: /api/thresholds =====
+void handleThresholds() {
+  setCORSHeaders();
+  
+  if (server.method() == HTTP_POST) {
+    String body = server.arg("plain");
+    StaticJsonDocument<200> doc;
+    deserializeJson(doc, body);
+    
+    if (doc.containsKey("temp")) tempThreshold = doc["temp"];
+    if (doc.containsKey("hum")) humThreshold = doc["hum"];
+    if (doc.containsKey("auto")) autoControl = doc["auto"];
+    
+    server.send(200, "application/json", "{\"status\":\"saved\"}");
+  } else {
+    StaticJsonDocument<200> doc;
+    doc["temp"] = tempThreshold;
+    doc["hum"] = humThreshold;
+    doc["auto"] = autoControl;
+    
+    String response;
+    serializeJson(doc, response);
+    server.send(200, "application/json", response);
+  }
+}
+
+// ===== API: /api/stored =====
+void handleStored() {
+  setCORSHeaders();
+  
+  DynamicJsonDocument doc(8192);
+  JsonArray array = doc.to<JsonArray>();
+  
+  for (int i = 0; i < totalReadings; i++) {
+    int idx = (readingIndex - totalReadings + i + MAX_READINGS) % MAX_READINGS;
+    JsonObject reading = array.createNestedObject();
+    reading["timestamp"] = readings[idx].timestamp;
+    reading["ds18b20"] = readings[idx].ds18b20_temp;
+    reading["dhtTemp"] = readings[idx].dht_temp;
+    reading["dhtHum"] = readings[idx].dht_hum;
+    reading["relay"] = readings[idx].relay;
+  }
+  
+  String response;
+  serializeJson(doc, response);
+  server.send(200, "application/json", response);
+}
+
+// ===== API: /api/export =====
+void handleExport() {
+  setCORSHeaders();
+  
+  String csv = "timestamp,ds18b20_temp,dht_temp,dht_hum,relay\n";
+  
+  for (int i = 0; i < totalReadings; i++) {
+    int idx = (readingIndex - totalReadings + i + MAX_READINGS) % MAX_READINGS;
+    csv += String(readings[idx].timestamp) + ",";
+    csv += String(readings[idx].ds18b20_temp, 2) + ",";
+    csv += String(readings[idx].dht_temp, 2) + ",";
+    csv += String(readings[idx].dht_hum, 2) + ",";
+    csv += (readings[idx].relay ? "ON" : "OFF") + "\n";
+  }
+  
+  server.send(200, "text/csv", csv);
+}
+
+// ===== Handle CORS Preflight =====
+void handleOptions() {
+  setCORSHeaders();
+  server.send(200, "text/plain", "");
+}
+
+// ===== Setup =====
+void setup() {
+  Serial.begin(115200);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+  
+  dht.begin();
+  ds18b20.begin();
+  
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nConnected! IP: " + WiFi.localIP().toString());
+  
+  // Routes
+  server.on("/api/data", HTTP_GET, handleData);
+  server.on("/api/relay/on", HTTP_GET, handleRelayOn);
+  server.on("/api/relay/off", HTTP_GET, handleRelayOff);
+  server.on("/api/thresholds", HTTP_GET, handleThresholds);
+  server.on("/api/thresholds", HTTP_POST, handleThresholds);
+  server.on("/api/stored", HTTP_GET, handleStored);
+  server.on("/api/export", HTTP_GET, handleExport);
+  
+  // Handle CORS preflight
+  server.onNotFound([]() {
+    if (server.method() == HTTP_OPTIONS) {
+      handleOptions();
+    } else {
+      setCORSHeaders();
+      server.send(404, "text/plain", "Not found");
+    }
+  });
+  
+  server.begin();
+  Serial.println("Server started!");
+}
+
+// ===== Loop =====
+void loop() {
+  server.handleClient();
+}
